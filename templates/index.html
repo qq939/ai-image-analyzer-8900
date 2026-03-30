@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 图片分析</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #000;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+        .canvas {
+            width: 100%;
+            max-width: 800px;
+            aspect-ratio: 16/9;
+            background: #000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            border-radius: 8px;
+        }
+        .canvas img {
+            max-width: 100%;
+            max-height: 100%;
+            object-fit: contain;
+        }
+        .canvas .placeholder {
+            color: #333;
+            font-size: 14px;
+        }
+        .description {
+            margin-top: 20px;
+            width: 100%;
+            max-width: 800px;
+            white-space: pre-line;
+        }
+        .rate-limit {
+            position: fixed;
+            top: 10px;
+            left: 10px;
+            color: #4caf50;
+            font-size: 12px;
+            font-family: monospace;
+            background: rgba(76,175,80,0.1);
+            padding: 5px 10px;
+            border-radius: 4px;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            cursor: pointer;
+        }
+        .model-info {
+            position: fixed;
+            top: 40px;
+            left: 10px;
+            color: #4caf50;
+            font-size: 12px;
+            font-family: monospace;
+            background: rgba(76,175,80,0.1);
+            padding: 5px 10px;
+            border-radius: 4px;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            cursor: pointer;
+        }
+        .model-info select {
+            background: transparent;
+            border: none;
+            color: #4caf50;
+            font-size: 12px;
+            font-family: monospace;
+            cursor: pointer;
+            outline: none;
+        }
+        .model-info select option {
+            background: #1a1a1a;
+            color: #4caf50;
+        }
+        .rate-limit input {
+            width: 40px;
+            background: transparent;
+            border: none;
+            color: #4caf50;
+            font-size: 12px;
+            font-family: monospace;
+            text-align: center;
+            outline: none;
+        }
+        .rate-limit input:focus {
+            background: rgba(76,175,80,0.2);
+            border-radius: 2px;
+        }
+        .ratio-info {
+            position: fixed;
+            top: 10px;
+            right: 10px;
+            color: #4caf50;
+            font-size: 12px;
+            font-family: monospace;
+            background: rgba(76,175,80,0.1);
+            padding: 5px 10px;
+            border-radius: 4px;
+        }
+        .replace-toggle {
+            position: fixed;
+            bottom: 15px;
+            right: 15px;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #111;
+            border: none;
+            cursor: pointer;
+            opacity: 0.3;
+            transition: opacity 0.2s, background 0.2s;
+            z-index: 100;
+        }
+        .replace-toggle.active {
+            background: #222;
+            opacity: 0.4;
+        }
+        .replace-toggle:hover {
+            opacity: 0.6;
+        }
+        .history {
+            margin-top: 15px;
+            padding: 10px;
+            background: rgba(255,255,255,0.03);
+            border-radius: 10px;
+            width: 100%;
+            max-width: 800px;
+        }
+        .history h3 {
+            color: #666;
+            font-size: 14px;
+            margin-bottom: 10px;
+        }
+        .history-item {
+            padding: 10px;
+            margin-bottom: 8px;
+            background: rgba(255,255,255,0.05);
+            border-radius: 6px;
+            border-left: 3px solid #667eea;
+        }
+        .history-item:first-child {
+            border-left-color: #4caf50;
+            background: rgba(76,175,80,0.1);
+        }
+        .history-model {
+            color: #666;
+            font-size: 11px;
+            margin-bottom: 4px;
+        }
+        .history-desc {
+            color: #888;
+            font-size: 14px;
+            white-space: pre-line;
+        }
+    </style>
+</head>
+<body>
+    <div class="rate-limit" id="rateLimit" title="滚轮调整或输入修改速率限制(秒)">
+        <span>限速:</span>
+        <input type="number" id="rateInput" min="1" max="3600" value="10">
+        <span>秒</span>
+    </div>
+    <div class="model-info" id="modelInfo">
+        <select id="modelSelect">
+            <option value="qwen3-vl:8b">qwen3-vl:8b</option>
+            <option value="qwen3-vl:30b">qwen3-vl:30b</option>
+        </select>
+    </div>
+    <div class="ratio-info" id="ratioInfo"></div>
+    <div class="replace-toggle active" id="replaceToggle" title="符号替换开关"></div>
+    <div class="canvas" id="canvas">
+        <span class="placeholder">等待图片...</span>
+    </div>
+    <div class="history" id="history" style="display:none;">
+        <div id="historyList"></div>
+    </div>
+
+    <script>
+        let replaceSymbolsEnabled = true;
+        let rateLimit = 10;
+        let lastUploadTime = 0;
+
+        // 加载模型选择
+        async function loadModel() {
+            try {
+                const resp = await fetch('/api/model');
+                const data = await resp.json();
+                document.getElementById('modelSelect').value = data.model;
+            } catch(e) {
+                console.error(e);
+            }
+        }
+
+        // 模型选择变更
+        document.getElementById('modelSelect').addEventListener('change', async function() {
+            const model = this.value;
+            try {
+                await fetch('/api/model', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({model: model})
+                });
+            } catch(e) {
+                console.error(e);
+            }
+        });
+
+        // 加载设置
+        async function loadSettings() {
+            try {
+                const resp = await fetch('/api/settings');
+                const data = await resp.json();
+                replaceSymbolsEnabled = data.replace_symbols;
+                updateToggleUI();
+            } catch(e) {
+                console.error(e);
+            }
+        }
+
+        // 加载速率限制
+        async function loadRateLimit() {
+            try {
+                const resp = await fetch('/api/rate_limit');
+                const data = await resp.json();
+                rateLimit = data.rate_limit;
+                document.getElementById('rateInput').value = rateLimit;
+            } catch(e) {
+                console.error(e);
+            }
+        }
+
+        function updateToggleUI() {
+            const toggle = document.getElementById('replaceToggle');
+            if (replaceSymbolsEnabled) {
+                toggle.classList.add('active');
+            } else {
+                toggle.classList.remove('active');
+            }
+        }
+
+        async function toggleReplaceSymbols() {
+            replaceSymbolsEnabled = !replaceSymbolsEnabled;
+            updateToggleUI();
+
+            try {
+                await fetch('/api/settings', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({replace_symbols: replaceSymbolsEnabled})
+                });
+            } catch(e) {
+                console.error(e);
+            }
+        }
+
+        // 速率限制输入框 - 直接输入
+        document.getElementById('rateInput').addEventListener('change', async function() {
+            let value = parseInt(this.value);
+            if (value < 1) value = 1;
+            if (value > 3600) value = 3600;
+            rateLimit = value;
+            this.value = value;
+            
+            try {
+                await fetch('/api/rate_limit', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({rate_limit: rateLimit})
+                });
+            } catch(e) {
+                console.error(e);
+            }
+        });
+
+        // 速率限制 - 鼠标滚轮
+        document.getElementById('rateLimit').addEventListener('wheel', async function(e) {
+            e.preventDefault();
+            let delta = e.deltaY > 0 ? -1 : 1;
+            let newValue = rateLimit + delta;
+            if (newValue < 1) newValue = 1;
+            if (newValue > 3600) newValue = 3600;
+            rateLimit = newValue;
+            document.getElementById('rateInput').value = rateLimit;
+            
+            try {
+                await fetch('/api/rate_limit', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({rate_limit: rateLimit})
+                });
+            } catch(e) {
+                console.error(e);
+            }
+        });
+
+        document.getElementById('replaceToggle').addEventListener('click', toggleReplaceSymbols);
+
+        async function loadRatio() {
+            try {
+                const resp = await fetch('/api/ratio');
+                const data = await resp.json();
+                document.getElementById('ratioInfo').textContent = data.description;
+            } catch(e) {
+                console.error(e);
+            }
+        }
+
+        async function loadImage() {
+            try {
+                const resp = await fetch('/api/current');
+                const data = await resp.json();
+
+                if (data.filename) {
+                    const canvas = document.getElementById('canvas');
+                    canvas.innerHTML = '<img src="/data/uploads/' + data.filename + '">';
+
+                    // 显示历史记录
+                    const historyDiv = document.getElementById('history');
+                    const historyList = document.getElementById('historyList');
+                    if (data.history && data.history.length > 0) {
+                        historyDiv.style.display = 'block';
+                        historyList.innerHTML = data.history.map((item, idx) => {
+                            const desc = item.description ? item.description : '';
+                            // 格式化时间戳为 HH:MM:SS
+                            const timeStr = item.time ? new Date(item.time * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '';
+                            return '<div class="history-item"><div class="history-model">[' + timeStr + '] [' + item.model + '] [' + item.elapsed + 's]</div><div class="history-desc">' + desc + '</div></div>';
+                        }).join('');
+                    }
+                }
+            } catch(e) {
+                console.error(e);
+            }
+        }
+
+        // 加载设置
+        loadSettings();
+        loadRateLimit();
+        loadRatio();
+        loadModel();
+
+        // 每3秒刷新一次
+        loadImage();
+        setInterval(loadImage, 3000);
+    </script>
+</body>
+</html>
